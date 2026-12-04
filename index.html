@@ -34,6 +34,7 @@
     display: flex; align-items: center; justify-content: space-between; gap: 8px;
   }
   header h1 { font-size: 18px; margin: 0; }
+  header .sync { font-size: 11px; font-weight: 400; opacity: .8; margin-left: 6px; }
   header button {
     background: rgba(255,255,255,.15); color: #fff; border: 0; border-radius: 8px;
     padding: 7px 10px; font-size: 13px;
@@ -114,7 +115,7 @@
 <body>
 
 <header>
-  <h1>Mall Lift Tracker</h1>
+  <h1>Mall Lift Tracker <span id="syncStatus" class="sync"></span></h1>
   <button id="exportBtn" title="Download an updated malls.js file">⬇ Data file</button>
 </header>
 <div class="tabs">
@@ -123,7 +124,7 @@
 </div>
 <div class="filters" id="filters"></div>
 <div class="banner" id="banner">
-  You've edited data on this device. Tap <b>⬇ Data file</b> to save it permanently.
+  <span id="bannerText">You've edited data on this device. Tap <b>⬇ Data file</b> to save it permanently.</span>
   <button id="resetBtn">Undo all edits</button>
 </div>
 
@@ -157,6 +158,12 @@
 </form>
 
 <script>
+// ---------- Shared Google Sheet (see SETUP.md) ----------
+// Paste your Apps Script web app URL (ends in /exec) between the quotes.
+// Leave it "" to keep data only on this device, like before.
+const SHEET_URL = "https://script.google.com/macros/s/AKfycbyakRE8Vb-kKoHzcLgZOY4oPp6xbgt8vQs1eFqGEjiJH9Zv4JQUimnYigbhOD7Wi6v3uQ/exec";
+const PASSCODE = "";   // only if you set one in the Apps Script
+
 // ---------- Settings ----------
 const STATUSES = ["Not contacted", "Contacted", "Meeting", "Proposal", "Won", "Lost"];
 const COLORS = {
@@ -172,14 +179,112 @@ if (!Array.isArray(malls)) malls = JSON.parse(JSON.stringify(MALLS));
 // Add any malls that are in malls.js but not yet on this device (matched by name)
 const known = new Set(malls.map(m => m.name.trim().toLowerCase()));
 MALLS.forEach(m => { if (!known.has(m.name.trim().toLowerCase())) malls.push(JSON.parse(JSON.stringify(m))); });
+// Each mall gets a fixed id (its original name) so renaming it doesn't create a duplicate
+const idOf = m => String(m.id || m.name).trim().toLowerCase();
+malls.forEach(m => m.id = idOf(m));
 let filter = "All";
-let editing = null;
+let editing = null;     // index into malls while the edit form is open
+let editingId = null;   // id of that mall (survives a refresh from the Sheet)
+
+const SYNC = !!SHEET_URL;
+const PENDING_KEY = "mallLiftTracker.pending";   // edits not yet sent to the Sheet
 
 function save() {
   localStorage.setItem(STORAGE_KEY, JSON.stringify(malls));
-  document.getElementById("banner").classList.add("show");
+  if (!SYNC) document.getElementById("banner").classList.add("show");
 }
-if (localStorage.getItem(STORAGE_KEY)) document.getElementById("banner").classList.add("show");
+if (!SYNC && localStorage.getItem(STORAGE_KEY)) document.getElementById("banner").classList.add("show");
+
+// ---------- Sync with Google Sheet ----------
+const statusEl = document.getElementById("syncStatus");
+function setStatus(text) { statusEl.textContent = text; }
+function showProblem(msg) {
+  document.getElementById("bannerText").textContent = msg;
+  document.getElementById("resetBtn").classList.add("hidden");
+  document.getElementById("banner").classList.toggle("show", !!msg);
+}
+const normalise = m => {
+  const num = v => (v === "" || v === null || v === undefined || isNaN(Number(v))) ? null : Number(v);
+  return {
+    id: idOf(m), name: String(m.name ?? ""), area: String(m.area ?? ""),
+    lat: num(m.lat), lng: num(m.lng), owner: String(m.owner ?? ""),
+    lifts: num(m.lifts), liftBrand: String(m.liftBrand ?? ""), liftAge: num(m.liftAge),
+    status: STATUSES.includes(m.status) ? m.status : "Not contacted",
+    nextStep: String(m.nextStep ?? ""), nextDate: String(m.nextDate ?? "")
+  };
+};
+const getPending = () => { try { return JSON.parse(localStorage.getItem(PENDING_KEY)) || {}; } catch (e) { return {}; } };
+const setPending = p => Object.keys(p).length
+  ? localStorage.setItem(PENDING_KEY, JSON.stringify(p)) : localStorage.removeItem(PENDING_KEY);
+
+async function api(body) {
+  const res = body
+    ? await fetch(SHEET_URL, { method: "POST", body: JSON.stringify({ key: PASSCODE, ...body }) })
+    : await fetch(SHEET_URL + "?key=" + encodeURIComponent(PASSCODE) + "&t=" + Date.now());
+  const data = await res.json();
+  if (!data.ok) throw new Error(data.error || "Sheet error");
+  return data.malls.map(normalise);
+}
+
+function useSheetData(list) {
+  malls = list;
+  localStorage.setItem(STORAGE_KEY, JSON.stringify(malls));   // offline copy
+  if (editingId) editing = malls.findIndex(m => m.id === editingId);
+  if (editingId == null) renderAll(); else needsRender = true;
+  setStatus("✓ synced " + new Date().toLocaleTimeString("en-SG", { hour: "numeric", minute: "2-digit" }));
+  showProblem("");
+}
+
+let syncing = false, needsRender = false, again = false;
+async function sync() {
+  if (!SYNC) return;
+  if (syncing) { again = true; return; }   // run once more when the current sync ends
+  syncing = true; again = false;
+  setStatus("syncing…");
+  try {
+    // 1. Send any edits that didn't get through earlier
+    const pending = getPending();
+    if (Object.keys(pending).length) {
+      await api({ action: "save", malls: Object.values(pending) });
+      setPending({});
+    }
+    // 2. Fetch the shared data
+    let list = await api();
+    // 3. First run: fill the empty Sheet with this device's data.
+    //    Later: add any new malls that were added to malls.js.
+    const have = new Set(list.map(m => m.id));
+    const names = new Set(list.map(m => m.name.trim().toLowerCase()));
+    const source = list.length ? MALLS.map(normalise) : malls.map(normalise);
+    const missing = source.filter(m => !have.has(m.id) && !names.has(m.name.trim().toLowerCase()));
+    if (missing.length) list = await api({ action: "add", malls: missing });
+    // Don't overwrite an edit made while we were syncing; the rerun below sends it
+    if (!Object.keys(getPending()).length) useSheetData(list);
+  } catch (e) {
+    setStatus("offline");
+    const n = Object.keys(getPending()).length;
+    showProblem(n ? `Can't reach the Google Sheet — ${n} edit(s) saved on this device and will sync automatically.`
+                  : "Can't reach the Google Sheet — showing the last copy saved on this device.");
+  } finally {
+    syncing = false;
+    if (again) sync();
+  }
+}
+
+async function pushEdit(m) {
+  const pending = getPending();
+  pending[m.id] = normalise(m);
+  setPending(pending);
+  await sync();
+}
+
+if (SYNC) {
+  document.getElementById("exportBtn").title = "Download a backup copy of the data as malls.js";
+  sync();
+  // Pick up changes made on other devices
+  document.addEventListener("visibilitychange", () => { if (!document.hidden) sync(); });
+  window.addEventListener("online", sync);
+  setInterval(() => { if (!document.hidden) sync(); }, 30000);
+}
 
 // ---------- Helpers ----------
 const esc = s => String(s ?? "").replace(/[&<>"']/g, c =>
@@ -274,6 +379,7 @@ document.getElementById("f_status").innerHTML = STATUSES.map(s => `<option>${s}<
 function openEdit(i) {
   editing = i;
   const m = malls[i];
+  editingId = m.id;
   document.getElementById("fName").textContent = m.name;
   FIELDS.forEach(f => document.getElementById("f_" + f).value = m[f] ?? "");
   map.closePopup();
@@ -284,18 +390,23 @@ function closeEdit() {
   document.getElementById("sheetBg").classList.remove("show");
   document.getElementById("sheet").classList.remove("show");
   editing = null;
+  editingId = null;
+  if (needsRender) { needsRender = false; renderAll(); }
 }
 document.getElementById("cancelBtn").onclick = closeEdit;
 document.getElementById("sheetBg").onclick = closeEdit;
 document.getElementById("sheet").onsubmit = e => {
   e.preventDefault();
   const m = malls[editing];
+  if (!m) { closeEdit(); return; }
   FIELDS.forEach(f => {
     let v = document.getElementById("f_" + f).value.trim();
     if (f === "lifts" || f === "liftAge") v = v === "" ? null : Number(v);
     m[f] = v;
   });
+  needsRender = false;
   save(); closeEdit(); renderAll();
+  if (SYNC) pushEdit(m);
 };
 
 // ---------- Download updated malls.js ----------
